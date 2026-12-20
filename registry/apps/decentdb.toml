@@ -1,9 +1,5 @@
 name = "decentdb"
 repository = "https://github.com/sphildreth/decentdb"
 category = "server"
-alternatives_to = [{ name = "sqlite", relation = "partial", notes = "Embedded relational database with more features, but with postgreSQL-like sql ."},
-    {name = "postgresql", relation = "partial", notes = "Embedded relational database with a postgreSQL-like sql. Useful for testing and for desktop apps."}]
-binaries = ["dencentdb"]
-
-[packages]
-cargo="decentdb"
+alternatives_to = [{ name = "sqlite", relation = "partial", notes = "Embedded relational database with more features (like a decimal type), but with postgreSQL-like sql.",compared_on = "linux",checked="2026-12-20"},
+    {name = "postgresql", relation = "partial", notes = "Embedded relational database with a postgreSQL-like sql. Useful for testing (as it supports creating a database in memory) and for desktop apps.",compared_on = "linux",checked="2026-12-20"}]
