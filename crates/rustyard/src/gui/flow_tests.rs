@@ -240,6 +240,44 @@ fn escape_closes_what_is_on_top() {
 }
 
 #[test]
+fn the_mouse_and_keyboard_go_back_unless_something_covers_the_page() {
+    use iced::keyboard::{Event, Key, Location, Modifiers, key};
+    use iced::mouse::{Button, Event::ButtonPressed};
+    let alt_left = Event::KeyPressed {
+        key: Key::Named(key::Named::ArrowLeft),
+        modified_key: Key::Named(key::Named::ArrowLeft),
+        physical_key: key::Physical::Code(key::Code::ArrowLeft),
+        location: Location::Standard,
+        modifiers: Modifiers::ALT,
+        text: None,
+        repeat: false,
+    };
+    let mouse = |button| {
+        mouse_shortcut(
+            iced::Event::Mouse(ButtonPressed(button)),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique(),
+        )
+    };
+    assert!(mouse(Button::Left).is_none());
+
+    let (_home, mut app) = opened("back-shortcuts");
+    let id = ids(&app, 1).remove(0);
+    for back in [mouse(Button::Back), shortcut(alt_left)] {
+        let back = back.expect("it goes back");
+        app.receipts = vec![receipt(&id, &[])];
+        let _ = app.update(Message::Open(id.clone()));
+        let _ = app.update(Message::AskUninstall(id.clone()));
+        let _ = app.update(back.clone());
+        assert!(app.detail.is_some() && app.dialog.is_some());
+        let _ = app.update(Message::Cancel);
+        let _ = app.update(back.clone());
+        assert!(app.detail.is_none());
+        assert_eq!(app.update(back).units(), 0, "a list keeps its place");
+    }
+}
+
+#[test]
 fn the_search_field_is_out_of_reach_under_a_question() {
     let (_home, mut app) = opened("search-under");
     assert!(app.update(Message::FocusSearch).units() > 0);
@@ -287,6 +325,39 @@ fn an_app_being_updated_cannot_be_removed_at_the_same_time() {
         app.notice
             .as_ref()
             .is_some_and(|(m, _)| m.contains("Already in progress"))
+    );
+}
+
+#[test]
+fn an_app_rustyard_stops_managing_leaves_my_apps() {
+    let (_home, mut app) = opened("stop-managing");
+    let id = ids(&app, 1).remove(0);
+    let r = Receipt {
+        method: Method::Package {
+            manager: Manager::Homebrew,
+            package: "--bad".into(),
+            installed_by: Some(receipts::InstalledBy::User),
+        },
+        ..receipt(&id, &[])
+    };
+    receipts::save(&app.paths, &r).unwrap();
+    app.receipts = vec![r.clone()];
+    app.busy.insert(id.clone(), "Updating…");
+    assert_eq!(
+        app.update(Message::StopManaging(id.clone())).units(),
+        0,
+        "not while it updates"
+    );
+    app.busy.clear();
+    assert!(app.update(Message::StopManaging(id.clone())).units() > 0);
+    assert!(app.busy.contains_key(&id));
+    let said = install::stop_managing(&r, &app.paths).map_err(|e| e.to_string());
+    let _ = app.update(Message::Unmanaged(id.clone(), said));
+    assert!(app.receipts.is_empty() && app.busy.is_empty());
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(m, error)| m.contains("no longer manages") && !error)
     );
 }
 

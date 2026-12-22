@@ -24,6 +24,9 @@ mod launch;
 mod layout_tests;
 mod place;
 mod plan;
+mod running;
+#[cfg(test)]
+mod running_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -47,7 +50,7 @@ use crate::paths::Paths;
 use crate::pkgmgr::{Manager, Task, which};
 use crate::platform::{Os, Platform};
 use crate::policy::Block;
-use crate::receipts::{self, Method, Receipt, Verification};
+use crate::receipts::{self, InstalledBy, Method, Receipt, Verification};
 use crate::registry::{App, Index};
 use crate::{Error, Result, bail, io_at, net, start_menu, version};
 use std::fs;
@@ -215,7 +218,8 @@ fn keeps_promise(planned: Verification, actual: Verification, file_name: &str) -
 #[derive(Debug, Clone)]
 pub struct Installed {
     pub receipt: Receipt,
-    /// What the user should know: old names that still open the old version.
+    /// What the user should know: old names that still open the old version, or
+    /// that the old version is still running.
     pub note: Option<String>,
 }
 
@@ -302,6 +306,7 @@ pub fn complete(
     interactive: bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Installed> {
+    let before = receipts::load(paths, &plan.id);
     let base = Receipt {
         id: plan.id.clone(),
         name: plan.name.clone(),
@@ -315,10 +320,12 @@ pub fn complete(
         launch: None,
         gui: app.manifest.gui,
         // Updating keeps the names the app has taken over.
-        replaces: receipts::load(paths, &plan.id).map(|r| r.replaces).unwrap_or_default(),
+        replaces: before.as_ref().map(|r| r.replaces.clone()).unwrap_or_default(),
         copies: Default::default(),
         sha256: None,
     };
+
+    let running = before.as_ref().and_then(|r| running::Running::before_update(r, paths));
 
     let _turn;
     let receipt = match &plan.action {
@@ -350,6 +357,7 @@ pub fn complete(
                 method: Method::Package {
                     manager: *manager,
                     package: package.clone(),
+                    installed_by: installed_by(*job, before.as_ref()),
                 },
                 source: format!("{}:{package}", manager.key()),
                 verification: Verification::PackageManager,
@@ -476,7 +484,13 @@ pub fn complete(
             }
         }
     };
-    finish(paths, receipt, app)
+    let mut done = finish(paths, receipt, app)?;
+    let still = running.and_then(|r| r.note(&done.receipt));
+    done.note = [done.note, still]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a} {b}"));
+    Ok(done)
 }
 
 /// Record what is now on disk and move the old names to it. Once the receipt
@@ -526,8 +540,10 @@ pub fn uninstall(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Remova
 pub fn remove(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Removal> {
     let mut out = Removal::default();
     match &r.method {
-        Method::Package { manager, package } => {
-            manager.command(Task::Remove, package)?.run(interactive)?;
+        Method::Package { manager, package, .. } => {
+            let command = manager.command(Task::Remove, package)?;
+            manager.check_removal(package)?;
+            command.run(interactive)?;
         }
         Method::Assisted { format } => {
             if cfg!(windows) && matches!(format, Format::Msi | Format::Installer) {
@@ -571,6 +587,47 @@ pub fn remove(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Removal> 
     receipts::delete(paths, &r.id)?;
     settle(paths, &r.id);
     Ok(out)
+}
+
+/// An update keeps what the receipt said.
+fn installed_by(job: PackageJob, before: Option<&Receipt>) -> Option<InstalledBy> {
+    match job {
+        PackageJob::Install => Some(InstalledBy::Rustyard),
+        PackageJob::Adopt => Some(InstalledBy::User),
+        PackageJob::Update => match before?.method {
+            Method::Package { installed_by, .. } => installed_by,
+            _ => None,
+        },
+    }
+}
+
+/// [`stop_managing`] without [`give_back_names`].
+pub fn forget(r: &Receipt, paths: &Paths) -> Result<()> {
+    let _turn = take_turn(paths);
+    receipts::delete(paths, &r.id)?;
+    settle(paths, &r.id);
+    Ok(())
+}
+
+/// Forget an app its package manager keeps, and give back its old names. The
+/// app itself is not touched. What to tell the user.
+pub fn stop_managing(r: &Receipt, paths: &Paths) -> Result<String> {
+    let Method::Package { manager, .. } = &r.method else {
+        bail!(
+            "No package manager has {}, so nothing else would update or remove it. Uninstall it instead.",
+            r.name
+        );
+    };
+    forget(r, paths)?;
+    let said = format!(
+        "Rustyard no longer manages {}. It is still installed with {}.",
+        r.name,
+        manager.label()
+    );
+    Ok(match give_back_names(r, paths, true) {
+        (_, Some(note)) => format!("{said} {note}"),
+        (_, None) => said,
+    })
 }
 
 /// Give back the old names of the removed `r`. The app is gone either way, so

@@ -482,6 +482,7 @@ impl Rustyard {
                 self.show_tech = false;
                 return Task::batch([self.plan(id), to_top()]);
             }
+            Message::Back if self.detail.is_none() || self.modal() || self.walk.is_some() => {}
             Message::Back => {
                 self.detail = None;
                 return scroll_to(self.list_offset);
@@ -752,7 +753,20 @@ impl Rustyard {
                     return self.ask(Dialog::Uninstall(Box::new(r)));
                 }
             }
-            Message::Uninstalled(id, res) => {
+            Message::StopManaging(id) => {
+                let Some(r) = self.receipt(&id).cloned() else {
+                    return Task::none();
+                };
+                if !self.started(&id, "Letting go…") {
+                    return Task::none();
+                }
+                let paths = self.paths.clone();
+                return work(
+                    move || install::stop_managing(&r, &paths).map_err(|e| e.to_string()),
+                    move |res| Message::Unmanaged(id.clone(), res),
+                );
+            }
+            Message::Uninstalled(id, res) | Message::Unmanaged(id, res) => {
                 self.busy.remove(&id);
                 self.plans.remove(&id);
                 self.receipts = receipts::load_all(&self.paths);

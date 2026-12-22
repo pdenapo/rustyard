@@ -189,7 +189,8 @@ fn receipt(id: &str, manager: &str) -> String {
     format!(
         "id = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\nsource = \"{manager}:{id}\"\n\
          verification = \"package-manager\"\ninstalled_at = 1\n\n\
-         [method]\ntype = \"package\"\nmanager = \"{manager}\"\npackage = \"{id}\"\n"
+         [method]\ntype = \"package\"\nmanager = \"{manager}\"\npackage = \"{id}\"\n\
+         installed_by = \"rustyard\"\n"
     )
 }
 
@@ -640,6 +641,45 @@ fn a_question_nobody_can_answer_ends_with_1() {
         );
         assert_eq!(home.calls(), calls, "{case}");
         assert_eq!(home.0.join("receipts/eza.toml").exists(), installed, "{case}");
+    }
+}
+
+#[test]
+fn an_app_the_user_had_stays_theirs_until_they_uninstall_it() {
+    for leave in [&["unmanage", "eza"][..], &["self", "uninstall", "--apps"]] {
+        let home = Home::new("adopted", "cargo");
+        home.write("config.toml", &format!("{OFFLINE}install_with = \"cargo\"\n"));
+        std::fs::create_dir_all(home.0.join("cache")).unwrap();
+        home.write(
+            "cache/index.json",
+            &registry_with_a_cargo_package().replace("eza-crate", "eza"),
+        );
+        home.add_stub("ls");
+        let theirs = || home.read("receipts/eza.toml").contains("installed_by = \"user\"");
+
+        let out = home.run(&["install", "eza", "--yes"]);
+        assert!(out.status.success() && theirs(), "{}", said(&out));
+        assert!(
+            home.calls().iter().all(|c| c == "install --list"),
+            "adopting only looks: {:?}",
+            home.calls()
+        );
+        let out = home.run(&["update", "eza", "--yes"]);
+        assert!(out.status.success() && theirs(), "{}", said(&out));
+        let out = home.run(&["replace", "eza", "--yes"]);
+        assert!(out.status.success() && theirs(), "{}", said(&out));
+        assert!(home.script_file().exists());
+
+        let out = home.run(leave);
+
+        assert!(out.status.success(), "{leave:?}: {}", said(&out));
+        assert!(!home.0.join("receipts/eza.toml").exists(), "{leave:?}");
+        assert!(!home.script_file().exists(), "{leave:?}: `ls` is the old one again");
+        assert!(
+            !home.calls().iter().any(|c| c.starts_with("uninstall")),
+            "{leave:?}: {:?}",
+            home.calls()
+        );
     }
 }
 
@@ -1474,4 +1514,81 @@ fn mcp_update_with_good_receipts_has_no_note() {
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(!text.contains(NOTE), "{text}");
     home.assert_script_moved();
+}
+
+#[cfg(unix)]
+const REMOVALS: [(&str, &str, &str, &str); 2] = [
+    (
+        "apt",
+        "apt-get",
+        "-s remove -y eza",
+        "Remv eza-themes [1.0]\nRemv eza [99.0.0]\n",
+    ),
+    (
+        "dnf",
+        "rpm",
+        "-e --test eza",
+        "error: Failed dependencies:\n\teza >= 1 is needed by (installed) eza-themes-1.0-1.fc45.noarch\n",
+    ),
+];
+
+#[cfg(unix)]
+fn system_manager(manager: &str, asked: &str, answer: &str, code: u8) -> Home {
+    let home = Home::new("system-removal", "pkexec");
+    for program in ["apt-get", "dnf", "rpm"] {
+        home.add_stub(program);
+    }
+    let stream = if asked == "rpm" { " >&2" } else { "" };
+    let script =
+        format!("#!/bin/sh\necho \"$*\" >> \"${{0%/*}}/calls.txt\"\nprintf '%s' '{answer}'{stream}\nexit {code}\n");
+    home.write(&format!("stubs/{asked}"), &script);
+    home.write("receipts/eza.toml", &receipt("eza", manager));
+    home
+}
+
+#[cfg(unix)]
+#[test]
+fn an_uninstall_that_would_remove_other_packages_is_refused() {
+    for (manager, asked, question, answer) in REMOVALS {
+        let code = u8::from(manager == "dnf");
+        let home = system_manager(manager, asked, answer, code);
+        let out = home.run(&["uninstall", "eza", "--yes"]);
+        assert_eq!(out.status.code(), Some(1), "{manager}: {}", said(&out));
+        let why = stderr(&out);
+        assert!(
+            why.contains("eza-themes") && why.contains("Nothing was removed"),
+            "{why}"
+        );
+        assert_eq!(home.calls(), [question], "{manager}: only the question was asked");
+        assert!(home.0.join("receipts/eza.toml").exists(), "{manager}: still managed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_uninstall_that_cannot_be_checked_first_is_refused() {
+    for (manager, asked, question, _) in REMOVALS {
+        let home = system_manager(manager, asked, "E: something is broken", 100);
+        let out = home.run(&["uninstall", "eza", "--yes"]);
+        assert_eq!(out.status.code(), Some(1), "{manager}: {}", said(&out));
+        assert!(stderr(&out).contains("Nothing was removed"), "{}", stderr(&out));
+        assert_eq!(home.calls(), [question], "{manager}: only the question was asked");
+        assert!(home.0.join("receipts/eza.toml").exists(), "{manager}: still managed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_uninstall_that_removes_only_the_app_goes_ahead() {
+    for (manager, asked, question, _) in REMOVALS {
+        let answer = if manager == "apt" { "Remv eza [99.0.0]\n" } else { "" };
+        let home = system_manager(manager, asked, answer, 0);
+        let out = home.run(&["uninstall", "eza", "--yes"]);
+        assert!(out.status.success(), "{manager}: {}", said(&out));
+        let calls = home.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0], question);
+        assert!(calls[1].ends_with("remove -y eza"), "{calls:?}");
+        assert!(!home.0.join("receipts/eza.toml").exists(), "{manager}: forgotten");
+    }
 }
