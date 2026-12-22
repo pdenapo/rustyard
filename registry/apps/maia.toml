@@ -1,0 +1,5 @@
+name = "Maia"
+repository = "https://github.com/yappologistic/Maia/"
+description = "A fast, keyboard-first file manager for Linux, written in Rust with egui. One binary of under 8 MB, drawn on the GPU, with split panels, tabs, live filtering, previews and background file operations."
+category = "productivity"
+gui = true
