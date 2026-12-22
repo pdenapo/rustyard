@@ -124,6 +124,11 @@ pub const DEPENDENCIES: &str = "Dependencies";
 pub const FLAGS: &str = "Red flags";
 pub const SOURCE: &str = "Source review";
 pub const SANDBOX: &str = "Sandbox run";
+pub const JOBS: [(&str, &[&str]); 3] = [
+    ("inspect", &[DEPENDENCIES, FLAGS, BUILD]),
+    ("source", &[SOURCE]),
+    ("sandbox", &[SANDBOX]),
+];
 
 pub struct Verdict {
     pub comment: String,
@@ -132,38 +137,84 @@ pub struct Verdict {
     pub until: Option<String>,
 }
 
+/// The only checks that can stop an app: whether its files or its source
+/// look like malware, and whether its manifest could be read at all.
+const DECIDES: [&str; 3] = [super::review::VIRUSTOTAL, SOURCE, super::review::MANIFEST];
+
 /// Checks of who made the app and whether its files were built from its
-/// source, not of what they do. When one cannot decide, the app is still
-/// listed, labelled Unverified build when the build is not proven.
+/// source, not of what they do. When one cannot decide, the app is labelled
+/// Unverified build when the build is not proven.
 const ORIGIN: [&str; 3] = [super::review::PROVENANCE, super::review::PUBLISHER, BUILD];
+
+/// A check outside [`DECIDES`] that did not pass is told, not obeyed: ➖ for
+/// where the app comes from, ⚠️ for anything else it found.
+fn advise_only(c: &mut Check) {
+    if c.outcome < Outcome::Human || DECIDES.contains(&c.name.as_str()) {
+        return;
+    }
+    c.outcome = if ORIGIN.contains(&c.name.as_str()) {
+        Outcome::Unproven
+    } else {
+        Outcome::Noted
+    };
+}
 
 /// Marks the workflow's comment, so a later run edits it instead of adding one.
 pub const MARKER: &str = "<!-- rustyard-review -->";
 /// Followed by the time to run the check again, for the recheck workflow.
 pub const RECHECK: &str = "<!-- rustyard-review-recheck: ";
 
+/// The later checks `app` gets.
+fn later_checks(app: &AppReview) -> impl Iterator<Item = &'static str> + use<> {
+    let downloads = app.target.as_ref().is_some_and(|t| !t.files.is_empty());
+    LATER_CHECKS.into_iter().chain(downloads.then_some(BUILD))
+}
+
+/// `apps` with every check but the source review, each with the outcome the
+/// comment gives it, so that the paid source review waits for the free ones.
+/// A check that did not run needs a maintainer here, though it does not stop
+/// the listing.
+pub fn before_source(mut apps: Vec<AppReview>, parts: &[Part]) -> Vec<AppReview> {
+    for app in &mut apps {
+        let mut missing = Vec::new();
+        if app.target.is_some() {
+            for name in later_checks(app).filter(|n| *n != SOURCE) {
+                match parts.iter().find(|p| p.app == app.id && p.check.name == name) {
+                    Some(p) => app.checks.push(p.check.clone()),
+                    None => missing.push(Check::new(name, Outcome::Human, "Did not run.")),
+                }
+            }
+        }
+        app.checks.iter_mut().for_each(advise_only);
+        app.checks.append(&mut missing);
+    }
+    apps
+}
+
 /// The comment and the verdict for `apps` with the `parts` other jobs wrote.
-/// `auto`: a pull request that passes merges itself once CI passes.
-pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option<Verdict> {
+/// `auto`: a maintainer added the `merge` label, so a pull request whose
+/// source review is clean merges once CI passes. `others`: files the pull
+/// request changes besides adding apps, which that label does not merge.
+pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool, others: &[String]) -> Option<Verdict> {
     if apps.is_empty() {
         return None;
     }
     for app in &mut apps {
-        let downloads = app.target.as_ref().is_some_and(|t| !t.files.is_empty());
-        let expected = LATER_CHECKS.into_iter().chain(downloads.then_some(BUILD));
-        for name in expected {
+        for name in later_checks(app) {
             match parts.iter().find(|p| p.app == app.id && p.check.name == name) {
                 Some(p) => app.checks.push(p.check.clone()),
-                None => app
-                    .checks
-                    .push(Check::new(name, Outcome::Human, "Did not run: see the workflow's log.")),
+                None => {
+                    let outcome = if DECIDES.contains(&name) {
+                        Outcome::Human
+                    } else {
+                        Outcome::Unproven
+                    };
+                    app.checks
+                        .push(Check::new(name, outcome, "Did not run: see the workflow's log."))
+                }
             }
         }
-        for c in &mut app.checks {
-            if c.outcome == Outcome::Human && ORIGIN.contains(&c.name.as_str()) {
-                c.outcome = Outcome::Unproven;
-            }
-        }
+        app.checks.iter_mut().for_each(advise_only);
     }
     let worst = |a: &AppReview| a.checks.iter().map(|c| c.outcome).max().unwrap_or(Outcome::Pass);
     let outcome = apps.iter().map(worst).max().unwrap_or(Outcome::Pass);
@@ -176,21 +227,41 @@ pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option
                 .max()
         })
         .flatten();
+    let source_clean = apps
+        .iter()
+        .flat_map(|a| &a.checks)
+        .filter(|c| c.name == SOURCE)
+        .all(|c| matches!(c.outcome, Outcome::Pass | Outcome::Noted));
+    let auto = auto && others.is_empty();
+    let merges = if !others.is_empty() {
+        by_hand(others)
+    } else if auto {
+        "It merges once CI passes.".to_string()
+    } else {
+        "A maintainer merges it, or adds the `merge` label to merge it once CI passes.".to_string()
+    };
     let head = match outcome {
-        Outcome::Pass if auto => "✅ Every check passed. It merges on its own once CI passes.".to_string(),
-        Outcome::Pass => "✅ Every check passed. Ready for a maintainer's review.".to_string(),
-        Outcome::Noted | Outcome::Unproven if auto => "✅ Every check that decides passed. It merges on its own once CI passes. \
-             ⚠️ marks what Rustyard tells people about the app, and ➖ what could not be confirmed: neither stops the listing."
-            .to_string(),
-        Outcome::Noted | Outcome::Unproven => "✅ Every check that decides passed. Ready for a maintainer's review. \
-             ⚠️ marks what Rustyard tells people about the app, and ➖ what could not be confirmed: neither stops the listing."
-            .to_string(),
+        Outcome::Pass => format!("✅ Every check passed. {merges}"),
+        Outcome::Noted | Outcome::Unproven => format!(
+            "✅ Every check that decides passed. {merges} \
+             ⚠️ marks what is worth knowing, and ➖ what could not be confirmed: neither stops the listing."
+        ),
+        Outcome::Human if auto && source_clean => format!(
+            "👀 A maintainer added the `merge` label, which accepts these, so it merges once CI passes:\n\n{}",
+            reasons(&apps, outcome)
+        ),
         Outcome::Wait => match &until {
             Some(t) => format!("⏳ Not yet: this check runs again on its own after {t}."),
             None => "⏳ Not yet: a maintainer can re-run this check later.".to_string(),
         },
-        Outcome::Human => "👀 Some checks could not decide. A maintainer will look at it.".to_string(),
-        Outcome::Fail => "❌ Not ready to merge: see below. A maintainer will look at it with you.".to_string(),
+        Outcome::Human if !others.is_empty() => {
+            format!("👀 A maintainer decides on:\n\n{}\n{merges}", reasons(&apps, outcome))
+        }
+        Outcome::Human => format!("👀 A maintainer decides on:\n\n{}", reasons(&apps, outcome)),
+        Outcome::Fail => format!(
+            "❌ Not ready to merge:\n\n{}\nA maintainer will look at it with you.",
+            reasons(&apps, outcome)
+        ),
     };
     let mut body = String::new();
     for app in &apps {
@@ -229,6 +300,8 @@ pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option
         .unwrap_or_default();
     let comment = format!(
         "{MARKER}\n{recheck}## New app check\n\n{head}\n\n{body}{badges}---\n\
+         To run the check again, for example after a new release, a maintainer adds the `recheck` label. \
+         A push that changes no manifest does not run it again.\n\n\
          Each new app is checked before it is listed: how its files were built, what its source does, \
          what it does when it runs, who publishes it and, for a new project, VirusTotal's verdict. \
          [Contributing guide](https://github.com/rustyardorg/rustyard/blob/main/CONTRIBUTING.md#how-a-new-app-is-checked)\n"
@@ -238,6 +311,35 @@ pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option
         outcome,
         until,
     })
+}
+
+fn by_hand(others: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let shown: Vec<String> = others.iter().take(SHOWN).map(|f| format!("`{}`", plain(f))).collect();
+    let more = match others.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "It changes more than new apps ({}{more}), so a maintainer reads those changes and merges it by hand.",
+        shown.join(", ")
+    )
+}
+
+/// One line for each check that gave `outcome`, the one that decides the verdict.
+fn reasons(apps: &[AppReview], outcome: Outcome) -> String {
+    apps.iter()
+        .flat_map(|a| a.checks.iter().map(move |c| (a, c)))
+        .filter(|(_, c)| c.outcome == outcome)
+        .map(|(a, c)| {
+            let app = if apps.len() > 1 {
+                format!(" (`{}`)", plain(&a.id))
+            } else {
+                String::new()
+            };
+            format!("- **{}**{app}: {}\n", c.name, one_line(&c.detail))
+        })
+        .collect()
 }
 
 /// For the person who opened the pull request, when they make the app and a
@@ -250,6 +352,7 @@ fn maker_help(app: &AppReview) -> String {
         .checks
         .iter()
         .filter(|c| c.outcome > Outcome::Pass && c.outcome != Outcome::Wait)
+        .filter(|c| !c.detail.starts_with("Not run") && !c.detail.starts_with("Did not run"))
         .filter_map(|c| tip(&c.name, c.outcome).map(|t| format!("- **{}:** {t}\n", c.name)))
         .collect();
     if tips.is_empty() {
@@ -360,6 +463,7 @@ pub fn plain(s: &str) -> String {
 pub fn sandbox_findings(trace: &str, program: &str, home: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut network = Network::default();
+    let mut cwd = home.to_string();
     let mut note = |s: String| {
         if !found.contains(&s) {
             found.push(s);
@@ -401,11 +505,13 @@ pub fn sandbox_findings(trace: &str, program: &str, home: &str) -> Vec<String> {
             note("tried to trace another process".into());
         } else if call.starts_with("memfd_create(") {
             note("created an anonymous in-memory file (memfd_create)".into());
-        } else if let Some(path) = opened_path(call)
+        } else if let Some(to) = changed_folder(call, &cwd) {
+            cwd = to;
+        } else if let Some(path) = opened_path(call, &cwd)
             && is_bait(&path, home)
         {
             note(format!("opened a credentials file planted as bait: {path}"));
-        } else if let Some(path) = written_path(call)
+        } else if let Some(path) = written_path(call, &cwd)
             && let Some(why) = suspicious_write(&path, home)
         {
             note(format!("{why}: {path}"));
@@ -591,11 +697,53 @@ fn is_bait(path: &str, home: &str) -> bool {
     })
 }
 
-fn opened_path(call: &str) -> Option<String> {
+fn paths(call: &str, cwd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = call;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else { break };
+        let folder = rest[..start]
+            .strip_suffix(">, ")
+            .and_then(|b| b.rsplit_once('<'))
+            .map_or(cwd, |(_, folder)| folder);
+        out.push(absolute(folder, &after[..end]));
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn absolute(folder: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let from = if path.starts_with('/') { "" } else { folder };
+    for part in from.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn changed_folder(call: &str, cwd: &str) -> Option<String> {
+    if !call.trim_end().ends_with("= 0") {
+        return None;
+    }
+    if call.starts_with("chdir(") {
+        return paths(call, cwd).into_iter().next();
+    }
+    let folder = call.strip_prefix("fchdir(")?.split_once('<')?.1.split_once('>')?.0;
+    Some(folder.to_string())
+}
+
+fn opened_path(call: &str, cwd: &str) -> Option<String> {
     ["open(", "openat(", "openat2(", "creat("]
         .iter()
         .any(|c| call.starts_with(c))
-        .then(|| first_string(call))
+        .then(|| paths(call, cwd).into_iter().next())
         .flatten()
 }
 
@@ -663,7 +811,7 @@ fn first_string(call: &str) -> Option<String> {
 }
 
 /// The path a call creates, writes, renames to or deletes, if it does.
-fn written_path(call: &str) -> Option<String> {
+fn written_path(call: &str, cwd: &str) -> Option<String> {
     let name = call.split('(').next()?;
     let writes = match name {
         "open" | "openat" | "openat2" => ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"]
@@ -678,14 +826,7 @@ fn written_path(call: &str) -> Option<String> {
     if !writes || (matches!(name, "mkdir" | "mkdirat") && call.contains("= -1 EEXIST")) {
         return None;
     }
-    let mut strings = Vec::new();
-    let mut rest = call;
-    while let Some(s) = rest.find('"') {
-        let after = &rest[s + 1..];
-        let Some(e) = after.find('"') else { break };
-        strings.push(after[..e].to_string());
-        rest = &after[e + 1..];
-    }
+    let mut strings = paths(call, cwd);
     match name {
         "rename" | "renameat" | "renameat2" | "symlink" | "symlinkat" | "link" | "linkat" => strings.pop(),
         _ => strings.into_iter().next(),
@@ -709,9 +850,6 @@ fn suspicious_write(path: &str, home: &str) -> Option<&'static str> {
         ".pam_environment",
         ".xprofile",
     ];
-    if !path.starts_with('/') {
-        return None;
-    }
     if let Some(rel) = path.strip_prefix(home).and_then(|r| r.strip_prefix('/')) {
         return PERSIST
             .iter()
@@ -731,6 +869,10 @@ fn suspicious_write(path: &str, home: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verdict(apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option<Verdict> {
+        super::verdict(apps, parts, auto, &[])
+    }
 
     fn app(id: &str, outcomes: &[Outcome]) -> AppReview {
         AppReview {
@@ -756,14 +898,112 @@ mod tests {
     }
 
     #[test]
+    fn the_merge_label_accepts_what_a_maintainer_decides_but_not_an_unclean_source_review() {
+        let flagged = || {
+            let mut a = app("tool", &[Outcome::Pass]);
+            a.checks
+                .push(Check::new("VirusTotal", Outcome::Human, "Only one engine flags it."));
+            a
+        };
+        let v = verdict(vec![flagged()], passed("tool"), true).unwrap();
+        assert_eq!(v.outcome, Outcome::Human);
+        assert!(
+            v.comment.contains("which accepts these, so it merges once CI passes"),
+            "{}",
+            v.comment
+        );
+        let v = verdict(vec![flagged()], passed("tool"), false).unwrap();
+        assert!(v.comment.contains("A maintainer decides on"), "{}", v.comment);
+        let mut parts = passed("tool");
+        parts.retain(|p| p.check.name != SOURCE);
+        parts.push(part("tool", SOURCE, Outcome::Human));
+        let v = verdict(vec![flagged()], parts, true).unwrap();
+        assert!(v.comment.contains("A maintainer decides on"), "{}", v.comment);
+    }
+
+    #[test]
     fn every_check_passing_merges_itself_only_when_allowed() {
         assert!(verdict(Vec::new(), Vec::new(), true).is_none());
         let v = verdict(vec![app("tool", &[Outcome::Pass])], passed("tool"), true).unwrap();
         assert_eq!(v.outcome, Outcome::Pass);
-        assert!(v.comment.starts_with(MARKER) && v.comment.contains("merges on its own"));
+        assert!(v.comment.starts_with(MARKER) && v.comment.contains("merges once CI passes"));
         assert!(v.comment.contains("https://rustyard.store/apps/tool/"));
         let v = verdict(vec![app("tool", &[Outcome::Pass])], passed("tool"), false).unwrap();
-        assert!(v.comment.contains("Ready for a maintainer's review"));
+        assert!(v.comment.contains("adds the `merge` label to merge it"));
+    }
+
+    #[test]
+    fn changes_beyond_new_apps_are_named_and_merged_by_hand() {
+        let others = ["registry/apps/listed.toml".to_string(), "registry/security.toml".into()];
+        let mut unclean = passed("tool");
+        unclean.retain(|p| p.check.name != SOURCE);
+        for parts in [passed("tool"), unclean] {
+            let apps = vec![app("tool", &[Outcome::Pass])];
+            let v = super::verdict(apps, parts, true, &others).unwrap();
+            assert!(
+                v.comment.contains(
+                    "It changes more than new apps (`registry/apps/listed.toml`, `registry/security.toml`), \
+                     so a maintainer reads those changes and merges it by hand."
+                ),
+                "{}",
+                v.comment
+            );
+            assert!(!v.comment.contains("merges once CI passes"), "{}", v.comment);
+            assert!(!v.comment.contains("to merge it"), "{}", v.comment);
+        }
+    }
+
+    #[test]
+    fn the_source_review_waits_for_what_the_comment_would_stop_on() {
+        let target = Target {
+            owner: "o".into(),
+            repo: "r".into(),
+            tag: None,
+            downloads: false,
+            linux: None,
+            files: Vec::new(),
+        };
+        let mut a = app("tool", &[Outcome::Human]);
+        a.target = Some(target);
+        let mut parts = passed("tool");
+        parts.retain(|p| p.check.name != SANDBOX);
+        parts.push(part("tool", SANDBOX, Outcome::Human));
+        let outcomes = |a: &AppReview, parts: &[Part]| -> Vec<(String, Outcome)> {
+            before_source(vec![a.clone()], parts)
+                .remove(0)
+                .checks
+                .into_iter()
+                .map(|c| (c.name, c.outcome))
+                .collect()
+        };
+        assert_eq!(
+            outcomes(&a, &parts),
+            [
+                ("Provenance".to_string(), Outcome::Unproven),
+                (DEPENDENCIES.into(), Outcome::Pass),
+                (FLAGS.into(), Outcome::Pass),
+                (SANDBOX.into(), Outcome::Noted),
+            ]
+        );
+
+        a.checks = vec![Check::new("VirusTotal", Outcome::Human, "Defender flags it.")];
+        assert_eq!(outcomes(&a, &parts)[0].1, Outcome::Human);
+
+        parts.retain(|p| p.check.name != SANDBOX);
+        assert_eq!(
+            outcomes(&a, &parts).last(),
+            Some(&(SANDBOX.to_string(), Outcome::Human)),
+            "a check that crashed is not clear"
+        );
+    }
+
+    #[test]
+    fn every_later_check_has_one_job() {
+        let mut owned: Vec<&str> = JOBS.iter().flat_map(|(_, checks)| *checks).copied().collect();
+        let mut expected: Vec<&str> = LATER_CHECKS.into_iter().chain([BUILD]).collect();
+        owned.sort();
+        expected.sort();
+        assert_eq!(owned, expected);
     }
 
     #[test]
@@ -773,7 +1013,7 @@ mod tests {
         a.maker = Some("octo-cat".into());
         let v = verdict(vec![a], passed("tool"), true).unwrap();
         assert_eq!(v.outcome, Outcome::Unproven);
-        assert!(v.comment.contains("merges on its own"), "{}", v.comment);
+        assert!(v.comment.contains("merges once CI passes"), "{}", v.comment);
         assert!(v.comment.contains("| Provenance | ➖ x |"), "{}", v.comment);
         assert!(v.comment.contains("| Publisher | ➖ young |"), "{}", v.comment);
         assert!(
@@ -814,13 +1054,46 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_part_needs_a_maintainer() {
+    fn a_missing_source_review_needs_a_maintainer() {
+        let mut parts = passed("tool");
+        parts.retain(|p| p.check.name != SOURCE);
+        let v = verdict(vec![app("tool", &[Outcome::Pass])], parts, true).unwrap();
+        assert_eq!(v.outcome, Outcome::Human);
+        assert!(v.comment.contains("| Source review | 👀 Did not run"));
+        assert!(!v.comment.contains("After the merge"));
+
         let mut parts = passed("tool");
         parts.retain(|p| p.check.name != SANDBOX);
         let v = verdict(vec![app("tool", &[Outcome::Pass])], parts, true).unwrap();
+        assert_eq!(v.outcome, Outcome::Unproven);
+        assert!(v.comment.contains("| Sandbox run | ➖ Did not run"));
+    }
+
+    #[test]
+    fn only_virustotal_and_the_source_review_stop_it() {
+        let parts = vec![
+            part("tool", DEPENDENCIES, Outcome::Human),
+            part("tool", FLAGS, Outcome::Human),
+            part("tool", SOURCE, Outcome::Pass),
+            part("tool", SANDBOX, Outcome::Fail),
+        ];
+        let v = verdict(vec![app("tool", &[Outcome::Pass])], parts.clone(), true).unwrap();
+        assert_eq!(v.outcome, Outcome::Noted);
+        assert!(v.comment.contains("merges once CI passes"), "{}", v.comment);
+        assert!(v.comment.contains("| Red flags | ⚠️ y |"), "{}", v.comment);
+        assert!(v.comment.contains("| Sandbox run | ⚠️ y |"), "{}", v.comment);
+
+        let mut flagged = app("tool", &[Outcome::Pass]);
+        flagged.checks.push(Check::new("VirusTotal", Outcome::Fail, "flagged"));
+        assert_eq!(
+            verdict(vec![flagged], parts.clone(), true).unwrap().outcome,
+            Outcome::Fail
+        );
+
+        let mut suspicious = parts;
+        suspicious[2] = part("tool", SOURCE, Outcome::Human);
+        let v = verdict(vec![app("tool", &[Outcome::Pass])], suspicious, true).unwrap();
         assert_eq!(v.outcome, Outcome::Human);
-        assert!(v.comment.contains("| Sandbox run | 👀 Did not run"));
-        assert!(!v.comment.contains("After the merge"));
     }
 
     #[test]
@@ -838,9 +1111,45 @@ mod tests {
             (Outcome::Wait, Some("2026-12-22T10:00:00Z"))
         );
         assert!(v.comment.contains(&format!("{RECHECK}2026-12-22T10:00:00Z -->")));
-        let v = verdict(vec![waiting, app("b", &[Outcome::Fail])], parts, true).unwrap();
+        let mut flagged = app("b", &[Outcome::Pass]);
+        flagged.checks.push(Check::new("VirusTotal", Outcome::Fail, "flagged"));
+        let v = verdict(vec![waiting, flagged], parts, true).unwrap();
         assert_eq!((v.outcome, v.until), (Outcome::Fail, None));
         assert!(!v.comment.contains(RECHECK));
+    }
+
+    #[test]
+    fn the_comment_opens_with_what_decided_it() {
+        let mut flagged = app("tool", &[Outcome::Pass]);
+        flagged.checks.push(Check::new(
+            "VirusTotal",
+            Outcome::Fail,
+            "Kaspersky and Microsoft Defender flag `tool.exe`.",
+        ));
+        let v = verdict(vec![flagged], passed("tool"), true).unwrap();
+        let head = v.comment.split("### ").next().unwrap();
+        assert!(
+            head.contains(
+                "❌ Not ready to merge:\n\n- **VirusTotal**: Kaspersky and Microsoft Defender flag `tool.exe`."
+            ),
+            "{head}"
+        );
+
+        let mut parts = passed("a");
+        parts.extend(passed("b"));
+        parts.retain(|p| !(p.app == "b" && p.check.name == SOURCE));
+        let v = verdict(
+            vec![app("a", &[Outcome::Pass]), app("b", &[Outcome::Pass])],
+            parts,
+            true,
+        )
+        .unwrap();
+        let head = v.comment.split("### ").next().unwrap();
+        assert!(
+            head.contains("👀 A maintainer decides on:\n\n- **Source review** (`b`): Did not run"),
+            "{head}"
+        );
+        assert!(!head.contains("(`a`)"), "{head}");
     }
 
     #[test]
@@ -993,6 +1302,38 @@ write(1, "\0\1\0\0\0\1\0\0\0\0\0\0 not a lookup\n", 26) = 26
     }
 
     #[test]
+    fn a_relative_path_is_followed_to_the_file_it_names() {
+        let trace = r#"
+execve("/app/tool", ["/app/tool"], 0x7ffd) = 0
+open(".aws/credentials", O_RDONLY) = 3</home/sandbox/.aws/credentials>
+openat(AT_FDCWD</home/sandbox>, ".npmrc", O_RDONLY) = 3</home/sandbox/.npmrc>
+openat(4</home/sandbox/.ssh>, "id_ed25519", O_RDONLY) = 5</home/sandbox/.ssh/id_ed25519>
+openat(AT_FDCWD</home/sandbox>, "../sandbox/./.netrc", O_RDONLY) = 3</home/sandbox/.netrc>
+openat(AT_FDCWD</home/sandbox>, ".cache/tool", O_WRONLY|O_CREAT, 0644) = 3</home/sandbox/.cache/tool>
+renameat2(AT_FDCWD</tmp>, "x", 6</home/sandbox>, ".bashrc", 0) = 0
+chdir(".config") = 0
+mkdir("autostart", 0755) = 0
+fchdir(7</home/sandbox/.gnupg>) = 0
+open("private-keys-v1.d/key.key", O_RDONLY) = 3
+chdir("/etc") = -1 EACCES (Permission denied)
+unlink("x") = 0
+"#;
+        assert_eq!(
+            sandbox_findings(trace, APP, HOME),
+            [
+                "opened a credentials file planted as bait: /home/sandbox/.aws/credentials",
+                "opened a credentials file planted as bait: /home/sandbox/.npmrc",
+                "opened a credentials file planted as bait: /home/sandbox/.ssh/id_ed25519",
+                "opened a credentials file planted as bait: /home/sandbox/.netrc",
+                "changed a startup or login file: /home/sandbox/.bashrc",
+                "changed a startup or login file: /home/sandbox/.config/autostart",
+                "opened a credentials file planted as bait: /home/sandbox/.gnupg/private-keys-v1.d/key.key",
+                "changed a startup or login file: /home/sandbox/.gnupg/x",
+            ]
+        );
+    }
+
+    #[test]
     fn a_program_that_never_started_is_not_a_pass() {
         let trace = r#"execve("/app/tool", ["/app/tool"], 0x7ffd) = -1 ENOEXEC (Exec format error)"#;
         assert!(!sandbox_started(trace, APP));
@@ -1028,6 +1369,34 @@ write(1, "\0\1\0\0\0\1\0\0\0\0\0\0 not a lookup\n", 26) = 26
             v.comment
         );
         assert!(!v.comment.contains("- **Sandbox run:**"), "{}", v.comment);
+    }
+
+    #[test]
+    fn a_held_source_review_gives_the_maker_no_tip() {
+        let mut a = app("tool", &[Outcome::Pass]);
+        a.maker = Some("octo-cat".into());
+        let mut parts = passed("tool");
+        parts.retain(|p| p.check.name != SOURCE);
+        parts.push(Part {
+            app: "tool".into(),
+            check: Check::new(
+                SOURCE,
+                Outcome::Human,
+                "Not run: another check needs a maintainer first.",
+            ),
+        });
+        let v = verdict(vec![a], parts, true).unwrap();
+        assert!(
+            v.comment
+                .contains("👀 A maintainer decides on:\n\n- **Source review**: Not run: another check needs"),
+            "{}",
+            v.comment
+        );
+        assert!(
+            !v.comment.contains("- **Source review:** each finding"),
+            "{}",
+            v.comment
+        );
     }
 
     #[test]
